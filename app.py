@@ -7,10 +7,11 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from lead_agent import create_agent
 from lead_agent.agent import InvalidMessageError
 from lead_agent.config import get_settings
 from lead_agent.model.contract import ModelUnavailableError
+from lead_agent.model.factory import build_backend
+from lead_agent.qualify import QualificationAgent
 from lead_agent.storage import ChatStore
 
 CLOSED_REPLY = "Thanks, our team has your details and will follow up with you."
@@ -20,8 +21,8 @@ chat_lock = Lock()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Lazy model loading: the GGUF downloads/loads on the first chat request.
-    app.state.agent = create_agent()
+    # Lazy model loading: the GGUF loads on the first request that needs it.
+    app.state.agent = QualificationAgent(build_backend(get_settings()))
     app.state.store = ChatStore(get_settings().database_path)
     yield
 
@@ -35,10 +36,10 @@ app = FastAPI(
 
 
 class ChatRequest(BaseModel):
-    model_config = {"json_schema_extra": {"example": {"message": "Hello, I need a website"}}}
+    model_config = {"json_schema_extra": {"example": {"message": "Hello"}}}
 
     message: str = Field(min_length=1, max_length=1000)
-    # Leave out to start a new chat. Send it back to continue. (WhatsApp: the phone number.)
+    # Leave out to start a new chat. Send it back to continue.
     conversation_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
@@ -56,8 +57,7 @@ def health():
 
 @app.get("/ready")
 def readiness():
-    agent = app.state.agent
-    return {"status": "ready", "model_loaded": agent.is_ready()}
+    return {"status": "ready", "model_loaded": app.state.agent.is_ready()}
 
 
 @app.post("/api/v1/chat", response_model=ChatResponse)
