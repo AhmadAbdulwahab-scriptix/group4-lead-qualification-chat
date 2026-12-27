@@ -1,110 +1,100 @@
-"""Gradio 6.x UI wiring for Group 4 conversation history and error handling.
+"""HTTP API entry point for the lead-qualification backend."""
+from contextlib import asynccontextmanager
+from threading import Lock
+from typing import Any
+from uuid import uuid4
 
-This file provides a minimal chat shell focused on Issue #2 responsibilities:
-- Preserving conversation history across consecutive messages
-- Validating empty/whitespace input
-- Handling model, connection, and timeout errors without crashing
-- Offering a Retry button for failed messages and a Clear/Reset button
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-To integrate the real model later, pass a callable matching
-``(message: str, history: list[dict[str, str]]) -> str`` into ``create_app``.
-"""
+from lead_agent.agent import InvalidMessageError
+from lead_agent.config import get_settings
+from lead_agent.model.contract import ModelUnavailableError
+from lead_agent.model.factory import build_backend
+from lead_agent.qualify import QualificationAgent
+from lead_agent.storage import ChatStore
 
-from __future__ import annotations
+CLOSED_REPLY = "Thanks, our team has your details and will follow up with you."
+# One chat turn at a time: the local model cannot safely answer two requests at once.
+chat_lock = Lock()
 
-import gradio as gr
 
-from chat_service import (
-    ModelResponder,
-    handle_user_message,
-    mock_responder,
-    reset_conversation,
-    retry_last_message,
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Lazy model loading: the GGUF loads on the first request that needs it.
+    app.state.agent = QualificationAgent(build_backend(get_settings()))
+    app.state.store = ChatStore(get_settings().database_path)
+    yield
+
+
+app = FastAPI(
+    title="Lead Qualification API",
+    description="Headless backend using Phi-4-mini-instruct through llama.cpp.",
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 
-def _format_status(message: str) -> str:
-    """Format validation or error feedback cleanly for gr.Markdown."""
-    if not message:
-        return ""
-    return f"**Notice:** {message}"
+class ChatRequest(BaseModel):
+    model_config = {"json_schema_extra": {"example": {"message": "Hello"}}}
+
+    message: str = Field(min_length=1, max_length=1000)
+    # Leave out to start a new chat. Send it back to continue.
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
-def create_app(responder: ModelResponder | None = None) -> gr.Blocks:
-    """Build and return the Gradio Blocks application."""
-    active_responder = responder if responder is not None else mock_responder
-
-    with gr.Blocks(title="Group 4 Lead-Qualification Chat") as demo:
-        gr.Markdown(
-            "# Lead-Qualification Chat\n"
-            "Conversation history and error-handling shell "
-            "(temporary mock responder active until Phi-4-mini-instruct is connected)."
-        )
-
-        chatbot = gr.Chatbot(
-            label="Conversation",
-            height=420,
-            placeholder="Start a conversation below...",
-        )
-        status_banner = gr.Markdown(value="", visible=True)
-        pending_retry_state = gr.State(value=None)
-
-        user_input = gr.Textbox(
-            label="Your message",
-            placeholder="Type your message and press Enter...",
-            lines=1,
-            max_lines=4,
-            autofocus=True,
-        )
-
-        with gr.Row():
-            send_btn = gr.Button("Send", variant="primary")
-            retry_btn = gr.Button("Retry last message", variant="secondary")
-            clear_btn = gr.Button("Clear conversation", variant="stop")
-
-        def on_send(message: str, history: list[dict] | None):
-            updated_history, cleared_input, error_msg, pending = handle_user_message(
-                message,
-                history,
-                active_responder,
-            )
-            return updated_history, cleared_input, _format_status(error_msg), pending
-
-        def on_retry(pending_message: str | None, history: list[dict] | None):
-            updated_history, cleared_input, error_msg, pending = retry_last_message(
-                pending_message,
-                history,
-                active_responder,
-            )
-            return updated_history, cleared_input, _format_status(error_msg), pending
-
-        def on_clear():
-            history, cleared_input, error_msg, pending = reset_conversation()
-            return history, cleared_input, _format_status(error_msg), pending
-
-        send_btn.click(
-            fn=on_send,
-            inputs=[user_input, chatbot],
-            outputs=[chatbot, user_input, status_banner, pending_retry_state],
-        )
-        user_input.submit(
-            fn=on_send,
-            inputs=[user_input, chatbot],
-            outputs=[chatbot, user_input, status_banner, pending_retry_state],
-        )
-        retry_btn.click(
-            fn=on_retry,
-            inputs=[pending_retry_state, chatbot],
-            outputs=[chatbot, user_input, status_banner, pending_retry_state],
-        )
-        clear_btn.click(
-            fn=on_clear,
-            inputs=[],
-            outputs=[chatbot, user_input, status_banner, pending_retry_state],
-        )
-
-    return demo
+class ChatResponse(BaseModel):
+    conversation_id: str
+    reply: str
+    finished: bool
+    summary: dict[str, Any] | None = None
 
 
-if __name__ == "__main__":
-    create_app().launch()
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "lead-qualification-api"}
+
+
+@app.get("/ready")
+def readiness():
+    return {"status": "ready", "model_loaded": app.state.agent.is_ready()}
+
+
+@app.post("/api/v1/chat", response_model=ChatResponse)
+def chat(request: ChatRequest):
+    agent, store = app.state.agent, app.state.store
+    conversation_id = request.conversation_id or str(uuid4())
+    text = request.message.strip()
+
+    with chat_lock:
+        lead = store.get_lead(conversation_id)
+        if lead is not None:  # already qualified or handed to a person
+            store.save_turn(conversation_id, text, CLOSED_REPLY)
+            return ChatResponse(conversation_id=conversation_id, reply=CLOSED_REPLY,
+                                finished=True, summary=lead)
+        try:
+            turn = agent.respond(store.get_history(conversation_id), text)
+        except InvalidMessageError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ModelUnavailableError as exc:
+            raise HTTPException(status_code=503,
+                                detail="The language model is unavailable.") from exc
+        summary = turn.summary.to_dict() if turn.summary else None
+        store.save_turn(conversation_id, text, turn.reply, summary)
+
+    return ChatResponse(conversation_id=conversation_id, reply=turn.reply,
+                        finished=turn.finished, summary=summary)
+
+
+@app.get("/api/v1/conversations/{conversation_id}")
+def conversation(conversation_id: str):
+    messages = app.state.store.get_history(conversation_id)
+    if not messages:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"conversation_id": conversation_id, "messages": messages,
+            "summary": app.state.store.get_lead(conversation_id)}
+
+
+@app.get("/api/v1/leads")
+def leads():
+    return app.state.store.list_leads()
