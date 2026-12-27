@@ -46,7 +46,7 @@ class ChatStore:
         return [{"role": role, "content": content} for role, content in rows]
 
     def save_turn(self, conversation_id: str, user_text: str, reply: str,
-                summary: dict | None = None) -> None:
+                  summary: dict | None = None) -> None:
         """Save the message, the reply and any finished lead together."""
         with self._connect() as db:
             db.executemany(
@@ -60,12 +60,12 @@ class ChatStore:
     def get_lead(self, conversation_id: str) -> dict | None:
         with self._connect() as db:
             row = db.execute("SELECT summary FROM leads WHERE conversation_id = ?",
-                            (conversation_id,)).fetchone()
+                             (conversation_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def list_leads(self) -> list[dict]:
         with self._connect() as db:
             rows = db.execute("SELECT conversation_id, summary, created_at FROM leads "
-                            "ORDER BY created_at DESC").fetchall()
+                              "ORDER BY created_at DESC").fetchall()
         return [{"conversation_id": cid, "created_at": created, **json.loads(summary)}
                 for cid, summary, created in rows]
