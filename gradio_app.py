@@ -91,11 +91,14 @@ footer { display:none !important; }
 #chat .user-row .message button, #chat .bot-row .message button {
     background:transparent !important; box-shadow:none !important; }
 #inputbar { padding:10px; background:#fff; align-items:center; flex-wrap:nowrap !important; }
-#msg, #msg .block { border:0 !important; box-shadow:none !important; background:transparent !important; }
-#msg textarea { border-radius:24px !important; background:#f3effb !important; color:#1f1537 !important;
+#msg, #msg .block { border:0 !important; box-shadow:none !important;
+    background:transparent !important; }
+#msg textarea { border-radius:24px !important; background:#f3effb !important;
+    color:#1f1537 !important;
                 padding:12px 16px !important; border:1px solid #ddd0f7 !important; }
 #send { min-width:48px !important; max-width:48px; height:48px; border-radius:50% !important;
-        background:var(--brand) !important; color:#fff !important; font-size:20px; padding:0 !important; }
+        background:var(--brand) !important; color:#fff !important; font-size:20px;
+    padding:0 !important; }
 #reset { border:0 !important; border-radius:0 !important; background:#fff !important;
          color:var(--brand) !important; font-weight:600; }
 """
